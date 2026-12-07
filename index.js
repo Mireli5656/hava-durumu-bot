@@ -13,6 +13,11 @@ export default {
       return new Response("Missing BOT_TOKEN", { status: 500 });
     }
 
+    const accuKey = env.ACCUWEATHER_API_KEY;
+    if (!accuKey) {
+      return new Response("Missing ACCUWEATHER_API_KEY", { status: 500 });
+    }
+
     let update;
     try {
       update = await request.json();
@@ -30,11 +35,9 @@ export default {
 
     if (text === "/start" || text === "/help") {
       const intro = [
-        "Salam! Sadəcə şəhər, rayon və ya kənd adı yazın:",
-        "• Məsələn: *İmişli*, *Bakı*, *Şəki*, *Xınalıq*, *Quba*",
-        "• Eyni adlı bir neçə yer varsa, rayonu da əlavə edə bilərsiniz (məsələn: *Qaradonlu İmişli*)",
-        "",
-        "Bot avtomatik olaraq cari hava, UV, hava keyfiyyəti (AQI), günəş saatları, yaxın saatlar və 7 günlük proqnozu göstərəcək.",
+        "Salam! AccuWeather əsaslı hava botuna xoş gəlmisiniz.",
+        "Sadəcə şəhər, rayon və ya kənd adı yazın (məsələn: *İmişli*, *Bakı*, *Şəki*, *Quba*).",
+        "Bot *RealFeel™*, cari göstəricilər, yaxın saatlar və 5 günlük proqnozu göndərəcək.",
       ].join("\n");
 
       await sendMessage(env.BOT_TOKEN, chatId, intro);
@@ -48,60 +51,90 @@ export default {
     }
 
     try {
-      const matches = await searchPlaces(query);
-      if (!matches.length) {
+      const locations = await searchAccuLocations(query, accuKey);
+      if (!locations.length) {
         await sendMessage(
           env.BOT_TOKEN,
           chatId,
-          `"${esc(query)}" üzrə məkan tapılmadı. Adı dəqiqləşdirib yenidən yazın.`
+          `"${esc(query)}" üzrə AccuWeather-də məkan tapılmadı.`
         );
         return new Response("OK", { status: 200 });
       }
 
-      const primary = matches[0];
-      const title = formatPlaceTitle(primary);
-      const report = await buildFullReport(primary.latitude, primary.longitude, title, matches.slice(1));
-      await sendMessage(env.BOT_TOKEN, chatId, report);
-    } catch {
-      await sendMessage(
-        env.BOT_TOKEN,
-        chatId,
-        "Hava məlumatı alınarkən müvəqqəti xəta baş verdi. Bir az sonra yenidən yoxlayın."
+      const primary = locations[0];
+      const title = formatAccuTitle(primary);
+      const report = await buildAccuReport(
+        primary.Key,
+        title,
+        accuKey,
+        locations.slice(1)
       );
+
+      await sendMessage(env.BOT_TOKEN, chatId, report);
+    } catch (err) {
+      const errMsg = String(err?.message || "");
+      if (errMsg.includes("401") || errMsg.includes("403")) {
+        await sendMessage(
+          env.BOT_TOKEN,
+          chatId,
+          "AccuWeather API açarı ilə bağlı icazə xətası var. `ACCUWEATHER_API_KEY` dəyərini yoxlayın."
+        );
+      } else if (errMsg.includes("503") || errMsg.includes("429")) {
+        await sendMessage(
+          env.BOT_TOKEN,
+          chatId,
+          "AccuWeather sorğu limiti dolub və ya xidmət müvəqqəti məhdudlaşıb. Bir az sonra yenidən yoxlayın."
+        );
+      } else {
+        await sendMessage(
+          env.BOT_TOKEN,
+          chatId,
+          "AccuWeather məlumatı alınarkən xəta baş verdi. Bir az sonra yenidən yoxlayın."
+        );
+      }
     }
 
     return new Response("OK", { status: 200 });
   },
 };
 
-function formatPlaceTitle(place) {
-  return [place.name, place.admin1, place.country]
+function formatAccuTitle(loc) {
+  const name = loc?.LocalizedName || loc?.EnglishName || "";
+  const region = loc?.AdministrativeArea?.LocalizedName || loc?.AdministrativeArea?.EnglishName || "";
+  const country = loc?.Country?.LocalizedName || loc?.Country?.EnglishName || "";
+
+  return [name, region, country]
     .filter(Boolean)
     .filter((v, i, arr) => arr.indexOf(v) === i)
     .join(", ");
 }
 
-async function searchPlaces(query) {
+async function searchAccuLocations(query, apiKey) {
   const candidates = [query];
   if (!/azərbaycan|azerbaijan/i.test(query)) {
     candidates.push(`${query} Azerbaijan`);
   }
 
-  for (const name of candidates) {
-    const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=5&language=az&format=json`;
+  for (const q of candidates) {
+    const url =
+      `https://dataservice.accuweather.com/locations/v1/cities/search` +
+      `?apikey=${encodeURIComponent(apiKey)}&q=${encodeURIComponent(q)}&language=az&details=false`;
+
     const res = await fetch(url);
-    if (!res.ok) continue;
-    const data = await res.json();
-    if (data?.results?.length > 0) {
+    if (!res.ok) {
+      throw new Error(`Location search failed: ${res.status}`);
+    }
+
+    const list = await res.json();
+    if (Array.isArray(list) && list.length > 0) {
       const azFirst = [
-        ...data.results.filter((r) => r.country_code === "AZ"),
-        ...data.results.filter((r) => r.country_code !== "AZ"),
+        ...list.filter((item) => item?.Country?.ID === "AZ"),
+        ...list.filter((item) => item?.Country?.ID !== "AZ"),
       ];
       const seen = new Set();
       return azFirst.filter((item) => {
-        const key = `${item.name}|${item.admin1}|${item.country_code}`;
-        if (seen.has(key)) return false;
-        seen.add(key);
+        if (!item?.Key || seen.has(item.Key)) return false;
+        seen.add(item.Key);
         return true;
       });
     }
@@ -110,214 +143,141 @@ async function searchPlaces(query) {
   return [];
 }
 
-function describeWeather(code) {
-  if (code === 0) return "☀️ Açıq səma";
-  if (code === 1) return "🌤 Əsasən aydın";
-  if (code === 2) return "⛅ Qismən buludlu";
-  if (code === 3) return "☁️ Tutqun / buludlu";
-  if (code === 45 || code === 48) return "🌫 Duman / çən";
-  if (code >= 51 && code <= 55) return "🌦 Çiskin";
-  if (code === 56 || code === 57) return "🌧 Donan çiskin";
-  if (code === 61) return "🌦 Yüngül yağış";
-  if (code === 63) return "🌧 Mülayim yağış";
-  if (code === 65) return "🌧 Güclü yağış";
-  if (code === 66 || code === 67) return "🌨 Donan yağış";
-  if (code === 71) return "❄️ Yüngül qar";
-  if (code === 73) return "❄️ Mülayim qar";
-  if (code === 75) return "❄️ Güclü qar";
-  if (code === 77) return "🌨 Qar dənələri";
-  if (code >= 80 && code <= 82) return "🌦 Leysan yağış";
-  if (code === 85 || code === 86) return "🌨 Qar leysanı";
-  if (code >= 95) return "⛈ İldırım və tufan";
-  return "🌡 Dəyişkən hava";
+function weatherEmoji(iconNum) {
+  const n = Number(iconNum);
+  if ([1, 2, 30, 33, 34].includes(n)) return "☀️";
+  if ([3, 4, 5, 35, 36, 37].includes(n)) return "⛅";
+  if ([6, 7, 8, 38].includes(n)) return "☁️";
+  if ([11].includes(n)) return "🌫";
+  if ([12, 13, 14, 18, 26, 39, 40].includes(n)) return "🌧";
+  if ([15, 16, 17, 41, 42].includes(n)) return "⛈";
+  if ([19, 20, 21, 22, 23, 24, 25, 29, 43, 44].includes(n)) return "❄️";
+  return "🌡";
 }
 
-function windDirection(deg) {
-  if (deg === undefined || deg === null || Number.isNaN(Number(deg))) return "";
-  const dirs = ["Şimal", "Şm-Şq", "Şm-Şq", "Şq-Şm", "Şərq", "C-Şq", "C-Şq", "C-Şq", "Cənub", "C-Q", "C-Q", "C-Q", "Qərb", "Şm-Q", "Şm-Q", "Şm-Q"];
-  const idx = Math.round(((Number(deg) % 360) / 22.5)) % 16;
-  return dirs[idx];
-}
-
-function describeAqi(aqi) {
-  if (aqi === undefined || aqi === null) return null;
-  if (aqi <= 20) return `${aqi} (Çox yaxşı)`;
-  if (aqi <= 40) return `${aqi} (Yaxşı)`;
-  if (aqi <= 60) return `${aqi} (Orta)`;
-  if (aqi <= 80) return `${aqi} (Zəif)`;
-  if (aqi <= 100) return `${aqi} (Pis)`;
-  return `${aqi} (Çox pis)`;
-}
-
-function describeUv(uv) {
-  if (uv === undefined || uv === null) return null;
-  const val = Number(uv).toFixed(1);
-  if (uv < 3) return `${val} (Aşağı)`;
-  if (uv < 6) return `${val} (Orta)`;
-  if (uv < 8) return `${val} (Yüksək)`;
-  if (uv < 11) return `${val} (Çox yüksək)`;
-  return `${val} (Ekstremal)`;
-}
-
-function formatDayLabel(isoDate) {
+function formatDayShort(dateStr) {
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return String(dateStr).slice(0, 10);
   const days = ["Bazar", "B.e.", "Ç.a.", "Çərşənbə", "C.a.", "Cümə", "Şənbə"];
-  const d = new Date(`${isoDate}T12:00:00Z`);
-  const dayName = Number.isNaN(d.getTime()) ? "" : days[d.getUTCDay()];
-  const shortDate = isoDate.slice(5).split("-").reverse().join(".");
-  return dayName ? `${shortDate} (${dayName})` : shortDate;
+  const day = String(d.getDate()).padStart(2, "0");
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  return `${day}.${month} (${days[d.getDay()]})`;
 }
 
-function buildAdvice(cur, todayMaxUv) {
-  const tips = [];
-  const temp = Number(cur.temperature_2m);
-  const gusts = Number(cur.wind_gusts_10m ?? cur.wind_speed_10m ?? 0);
-  const code = Number(cur.weather_code);
+async function buildAccuReport(locationKey, title, apiKey, alternatives = []) {
+  const currentUrl =
+    `https://dataservice.accuweather.com/currentconditions/v1/${encodeURIComponent(locationKey)}` +
+    `?apikey=${encodeURIComponent(apiKey)}&language=az&details=true`;
 
-  if (!Number.isNaN(temp) && temp <= 0) {
-    tips.push("Şaxta var, isti geyinin və yollarda buzlanmaya diqqət edin.");
-  } else if (!Number.isNaN(temp) && temp >= 33) {
-    tips.push("İsti hava gözlənilir, bol su için və günorta günəşindən qorunun.");
-  }
+  const hourlyUrl =
+    `https://dataservice.accuweather.com/forecasts/v1/hourly/12hour/${encodeURIComponent(locationKey)}` +
+    `?apikey=${encodeURIComponent(apiKey)}&language=az&details=true&metric=true`;
 
-  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82) || code >= 95) {
-    tips.push("Yağıntı ehtimalı var, çətir götürmək faydalı olar.");
-  } else if ((code >= 71 && code <= 77) || code === 85 || code === 86) {
-    tips.push("Qar yağışı müşahidə olunur, sürüşkən yollara diqqət edin.");
-  }
+  const dailyUrl =
+    `https://dataservice.accuweather.com/forecasts/v1/daily/5day/${encodeURIComponent(locationKey)}` +
+    `?apikey=${encodeURIComponent(apiKey)}&language=az&details=true&metric=true`;
 
-  if (gusts >= 45) {
-    tips.push("Güclü külək əsir, açıq ərazilərdə ehtiyatlı olun.");
-  }
-
-  if (todayMaxUv !== null && todayMaxUv >= 6) {
-    tips.push("UV indeksi yüksəkdir, günəş eynəyi və qoruyucu krem məsləhətdir.");
-  }
-
-  return tips.length ? tips[0] : null;
-}
-
-async function buildFullReport(lat, lon, title, alternatives = []) {
-  const weatherUrl =
-    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-    `&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility` +
-    `&hourly=temperature_2m,precipitation_probability,weather_code` +
-    `&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,precipitation_probability_max` +
-    `&forecast_days=7&timezone=auto`;
-
-  const airUrl =
-    `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lon}` +
-    `&current=european_aqi,pm2_5,pm10&timezone=auto`;
-
-  const [weatherRes, airRes] = await Promise.all([
-    fetch(weatherUrl),
-    fetch(airUrl).catch(() => null),
+  const [curRes, hrRes, dayRes] = await Promise.all([
+    fetch(currentUrl),
+    fetch(hourlyUrl).catch(() => null),
+    fetch(dailyUrl).catch(() => null),
   ]);
 
-  if (!weatherRes.ok) throw new Error("Weather fetch failed");
-  const data = await weatherRes.json();
-
-  let airCurrent = null;
-  if (airRes && airRes.ok) {
-    const airData = await airRes.json().catch(() => null);
-    airCurrent = airData?.current || null;
+  if (!curRes.ok) {
+    throw new Error(`Current conditions failed: ${curRes.status}`);
   }
 
-  const cur = data.current || {};
-  const hourly = data.hourly || {};
-  const daily = data.daily || {};
+  const curArr = await curRes.json();
+  const cur = Array.isArray(curArr) ? curArr[0] : null;
+  if (!cur) {
+    throw new Error("Empty current conditions");
+  }
 
-  const wDir = windDirection(cur.wind_direction_10m);
-  const gustsText = cur.wind_gusts_10m ? `, şiddəti ${cur.wind_gusts_10m} km/saat` : "";
-  const windText = `${cur.wind_speed_10m} km/saat${wDir ? ` (${wDir})` : ""}${gustsText}`;
+  const tempC = cur.Temperature?.Metric?.Value;
+  const realFeelC = cur.RealFeelTemperature?.Metric?.Value;
+  const humidity = cur.RelativeHumidity;
+  const windSpeed = cur.Wind?.Speed?.Metric?.Value;
+  const windDir = cur.Wind?.Direction?.Localized || "";
+  const gustSpeed = cur.WindGust?.Speed?.Metric?.Value;
+  const pressure = cur.Pressure?.Metric?.Value;
+  const visibility = cur.Visibility?.Metric?.Value;
+  const precip1h = cur.PrecipitationSummary?.PastHour?.Metric?.Value;
+  const uvText = cur.UVIndexText || (cur.UVIndex !== undefined ? `${cur.UVIndex}` : null);
+  const icon = weatherEmoji(cur.WeatherIcon);
 
   const lines = [
     `📍 *${esc(title)}*`,
-    `${describeWeather(cur.weather_code)}`,
+    `${icon} ${esc(cur.WeatherText || "Hava məlumatı")}`,
     "",
-    "📊 *Hazırki Hava Göstəriciləri:*",
-    `• Temperatur: *${cur.temperature_2m}°C* (hiss olunan: *${cur.apparent_temperature}°C*)`,
-    `• Rütubət: *${cur.relative_humidity_2m}%* · Buludluluq: *${cur.cloud_cover ?? 0}%*`,
-    `• Külək: *${esc(windText)}*`,
-    `• Yağıntı: *${cur.precipitation ?? 0} mm*`,
+    "📊 *Hazırki Vəziyyət (AccuWeather):*",
   ];
 
-  if (cur.pressure_msl !== undefined && cur.pressure_msl !== null) {
-    lines.push(`• Atmosfer təzyiqi: *${Math.round(cur.pressure_msl)} hPa*`);
+  if (tempC !== undefined) {
+    const rfPart = realFeelC !== undefined ? ` (RealFeel™: *${realFeelC}°C*)` : "";
+    lines.push(`• Temperatur: *${tempC}°C*${rfPart}`);
+  }
+  if (humidity !== undefined && humidity !== null) {
+    lines.push(`• Rütubət: *${humidity}%*`);
+  }
+  if (windSpeed !== undefined) {
+    const dirPart = windDir ? ` (${windDir})` : "";
+    const gustPart = gustSpeed ? `, şiddəti ${gustSpeed} km/saat` : "";
+    lines.push(`• Külək: *${windSpeed} km/saat*${esc(dirPart)}${esc(gustPart)}`);
+  }
+  if (precip1h !== undefined && precip1h !== null) {
+    lines.push(`• Son 1 saat yağıntı: *${precip1h} mm*`);
+  }
+  if (pressure !== undefined && pressure !== null) {
+    lines.push(`• Təzyiq: *${Math.round(pressure)} mb*`);
+  }
+  if (visibility !== undefined && visibility !== null) {
+    lines.push(`• Görünüş məsafəsi: *${visibility} km*`);
+  }
+  if (uvText) {
+    lines.push(`• UV indeksi: *${esc(uvText)}*`);
   }
 
-  if (cur.visibility !== undefined && cur.visibility !== null) {
-    const visKm = (Number(cur.visibility) / 1000).toFixed(1);
-    lines.push(`• Görünüş məsafəsi: *${visKm} km*`);
-  }
-
-  const todayUv = daily.uv_index_max?.[0] ?? null;
-  const uvLabel = describeUv(todayUv);
-  const aqiLabel = describeAqi(airCurrent?.european_aqi);
-
-  if (uvLabel || aqiLabel) {
-    lines.push("", "🌿 *Atmosfer və Günəş:*");
-    if (aqiLabel) {
-      const pmPart =
-        airCurrent?.pm2_5 !== undefined && airCurrent?.pm10 !== undefined
-          ? ` (PM2.5: ${airCurrent.pm2_5}, PM10: ${airCurrent.pm10})`
-          : "";
-      lines.push(`• Hava keyfiyyəti (AQI): *${esc(aqiLabel)}*${esc(pmPart)}`);
-    }
-    if (uvLabel) {
-      lines.push(`• Maksimum UV indeksi: *${esc(uvLabel)}*`);
-    }
-    if (daily.sunrise?.[0] && daily.sunset?.[0]) {
-      const sr = String(daily.sunrise[0]).slice(11, 16);
-      const ss = String(daily.sunset[0]).slice(11, 16);
-      lines.push(`• Günəş: 🌅 *${esc(sr)}* — 🌇 *${esc(ss)}*`);
-    }
-  }
-
-  const advice = buildAdvice(cur, todayUv);
-  if (advice) {
-    lines.push("", `💡 *Qeyd:* ${esc(advice)}`);
-  }
-
-  if (hourly.time?.length && hourly.temperature_2m?.length) {
-    const nowStr = cur.time || "";
-    let startIdx = hourly.time.findIndex((t) => t >= nowStr);
-    if (startIdx < 0) startIdx = 0;
-
-    const steps = [0, 3, 6, 9, 12]
-      .map((offset) => startIdx + offset)
-      .filter((i) => i < hourly.time.length);
-
-    if (steps.length > 0) {
+  if (hrRes && hrRes.ok) {
+    const hrList = await hrRes.json().catch(() => []);
+    if (Array.isArray(hrList) && hrList.length > 0) {
       lines.push("", "🕒 *Yaxın Saatlar:*");
-      for (const idx of steps) {
-        const hm = String(hourly.time[idx]).slice(11, 16);
-        const temp = hourly.temperature_2m[idx];
-        const pop = hourly.precipitation_probability?.[idx];
-        const wCode = hourly.weather_code?.[idx];
-        const icon = wCode !== undefined ? describeWeather(wCode).split(" ")[0] : "•";
+      const indexes = [0, 2, 5, 8, 11].filter((i) => i < hrList.length);
+      for (const idx of indexes) {
+        const item = hrList[idx];
+        const dt = new Date(item.DateTime);
+        const hm = Number.isNaN(dt.getTime())
+          ? String(item.DateTime || "").slice(11, 16)
+          : `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
+        const hTemp = item.Temperature?.Value;
+        const pop = item.PrecipitationProbability;
+        const hIcon = weatherEmoji(item.WeatherIcon);
         const popPart = pop !== undefined && pop !== null ? ` · 💧 ${pop}%` : "";
-        lines.push(`${icon} ${esc(hm)} — *${temp}°C*${esc(popPart)}`);
+        lines.push(`${hIcon} ${esc(hm)} — *${hTemp}°C*${esc(popPart)}`);
       }
     }
   }
 
-  if (daily.time?.length) {
-    lines.push("", "📅 *7 Günlük Proqnoz:*");
-    for (let i = 0; i < daily.time.length; i++) {
-      const label = formatDayLabel(daily.time[i]);
-      const minT = daily.temperature_2m_min?.[i];
-      const maxT = daily.temperature_2m_max?.[i];
-      const rainSum = daily.precipitation_sum?.[i] ?? 0;
-      const popMax = daily.precipitation_probability_max?.[i];
-      const cond = describeWeather(daily.weather_code?.[i]);
-      const popText = popMax !== undefined && popMax !== null ? ` (${popMax}%)` : "";
-      lines.push(`• *${esc(label)}*: ${minT}° / ${maxT}°C · ${cond} · 🌧 ${rainSum} mm${esc(popText)}`);
+  if (dayRes && dayRes.ok) {
+    const dayData = await dayRes.json().catch(() => null);
+    const forecasts = dayData?.DailyForecasts;
+    if (Array.isArray(forecasts) && forecasts.length > 0) {
+      lines.push("", "📅 *5 Günlük Proqnoz:*");
+      for (const f of forecasts) {
+        const label = formatDayShort(f.Date);
+        const minT = f.Temperature?.Minimum?.Value;
+        const maxT = f.Temperature?.Maximum?.Value;
+        const dayPhrase = f.Day?.IconPhrase || "";
+        const rainProb = f.Day?.PrecipitationProbability;
+        const dIcon = weatherEmoji(f.Day?.Icon);
+        const probPart = rainProb !== undefined && rainProb !== null ? ` · 💧 ${rainProb}%` : "";
+        lines.push(`• *${esc(label)}*: ${minT}° / ${maxT}°C · ${dIcon} ${esc(dayPhrase)}${esc(probPart)}`);
+      }
     }
   }
 
   if (alternatives.length > 0) {
-    const altNames = alternatives.slice(0, 3).map((p) => formatPlaceTitle(p));
-    lines.push("", `🔎 *Oxşar nəticələr:* ${esc(altNames.join(" | "))}`);
+    const altNames = alternatives.slice(0, 3).map((p) => formatAccuTitle(p));
+    lines.push("", `🔎 *Digər uyğun yerlər:* ${esc(altNames.join(" | "))}`);
   }
 
   return lines.join("\n");
